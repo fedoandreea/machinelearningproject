@@ -184,9 +184,10 @@ if __name__ == "__main__":
     print("reference test RMSE:", root_mean_squared_error(y_test, reference_predictions),
           "| MAE:", mean_absolute_error(y_test, reference_predictions), "| leaves:", reference_tree.get_n_leaves())
     print("identical predictions:", np.mean(np.isclose(predictions, reference_predictions)) * 100, "%")
-    train_identical = np.mean(np.isclose(final_tree.predict(X_train), reference_tree.predict(X_train))) * 100
-print("identical TRAIN predictions:", train_identical, "%")
 
-for seed in range(10):
-    tree = DecisionTreeRegressor(max_depth=best_depth, min_samples_leaf=best_leaf, random_state=seed).fit(X_train, y_train)
-    print("sklearn random_state", seed, "test RMSE:", root_mean_squared_error(y_test, tree.predict(X_test)))
+    train_identical = np.mean(np.isclose(final_tree.predict(X_train), reference_tree.predict(X_train))) * 100
+    print("identical TRAIN predictions:", train_identical, "%")
+
+    for seed in range(10):
+        tree = DecisionTreeRegressor(max_depth=best_depth, min_samples_leaf=best_leaf, random_state=seed).fit(X_train, y_train)
+        print("sklearn random_state", seed, "test RMSE:", root_mean_squared_error(y_test, tree.predict(X_test)))
