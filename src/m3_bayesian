@@ -1,0 +1,172 @@
+import warnings
+from itertools import product
+
+import numpy as np
+from numpy.polynomial import polynomial as Pl
+from scipy.optimize import least_squares, nnls
+
+from data_loading import load_case1
+
+warnings.filterwarnings("ignore")
+
+N_GRID = 600
+TAUS = (0.7, 1.0)
+
+
+def arrays(df):
+    groups = (df["pump_id"].astype(str) + "_" + (df["elapsed_s"] // 300).astype(int).astype(str)).to_numpy()
+    return (df["speed_krpm"].to_numpy(float), df["pressure_rise_bar"].to_numpy(float),
+            df["power_w"].to_numpy(float), df["flow_m3_h"].to_numpy(float), groups)
+
+
+def group_k_fold(groups, n_splits=5, seed=0):
+    unique_groups = np.unique(groups)
+    np.random.default_rng(seed).shuffle(unique_groups)
+    for val_groups in np.array_split(unique_groups, n_splits):
+        is_val = np.isin(groups, val_groups)
+        yield np.where(~is_val)[0], np.where(is_val)[0]
+
+
+def rmse(y_true, y_pred):
+    return float(np.sqrt(np.mean((y_true - y_pred) ** 2)))
+
+
+def mae(y_true, y_pred):
+    return float(np.mean(np.abs(y_true - y_pred)))
+
+
+class Pump:
+    def __init__(self, deg_psi, deg_lam, bump_width, ridge_loss, ridge_curve=30.0, bump_spacing=0.1):
+        self.deg_psi, self.deg_lam, self.bump_width = deg_psi, deg_lam, bump_width
+        self.ridge_loss, self.ridge_curve, self.bump_spacing = ridge_loss, ridge_curve, bump_spacing
+        self.noise_rel = np.full(2, 0.02)
+        self.noise_abs = np.zeros(2)
+
+    def _parts(self, params):
+        n_psi, n_lam = self.deg_psi + 1, self.deg_lam + 1
+        return params[:n_psi], params[n_psi:n_psi + n_lam], params[n_psi + n_lam], params[n_psi + n_lam + 1:]
+
+    def _basis(self, speed):
+        return np.exp(-0.5 * ((speed[..., None] - self.centres) / self.bump_width) ** 2)
+
+    def mean(self, phi, speed, params):
+        psi, lam, p0, loss_weights = self._parts(params)
+        scaled_phi = (phi - self.phi_center) / self.phi_scale
+        pressure_mean = Pl.polyval(scaled_phi, psi)
+        power_mean = Pl.polyval(scaled_phi, lam) + (p0 + self._basis(speed) @ loss_weights) / speed**3
+        return pressure_mean, power_mean
+
+    def power_loss(self, speed):
+        return self._basis(speed) @ self._parts(self.theta)[3]
+
+    def variance(self, pressure_mean, power_mean, speed):
+        pressure_var = self.noise_rel[0] ** 2 * pressure_mean**2 + self.noise_abs[0] ** 2 / speed**4
+        power_var = self.noise_rel[1] ** 2 * power_mean**2 + self.noise_abs[1] ** 2 / speed**6
+        return pressure_var, power_var
+
+    def _fit_noise(self, pressure_resid, power_resid, pressure_mean, power_mean, speed):
+        variances = self.variance(pressure_mean, power_mean, speed)
+        for k, (resid, mean_pred, speed_exponent) in enumerate([(pressure_resid, pressure_mean, 2), (power_resid, power_mean, 3)]):
+            weights = 1.0 / (variances[k] + 1e-12)
+            design = np.column_stack([mean_pred**2, speed ** (-2.0 * speed_exponent)])
+            col_scale = np.abs(design).mean(0)
+            coefs = nnls((design / col_scale) * weights[:, None], resid**2 * weights)[0] / col_scale
+            self.noise_rel[k], self.noise_abs[k] = np.sqrt(coefs)
+
+    def fit(self, speed, pressure_rise, power, flow):
+        phi, pressure_coef, power_coef = flow / speed, pressure_rise / speed**2, power / speed**3
+        self.phi_center, self.phi_scale = phi.mean(), phi.std()
+        self.centres = np.arange(speed.min() - 0.1, speed.max() + 0.1 + 1e-9, self.bump_spacing)
+        n_bumps = len(self.centres)
+        n_psi, n_lam = self.deg_psi + 1, self.deg_lam + 1
+        scaled_phi = (phi - self.phi_center) / self.phi_scale
+        psi_design = np.vander(scaled_phi, n_psi, increasing=True)
+        lam_design = np.column_stack([np.vander(scaled_phi, n_lam, increasing=True), speed**-3.0])
+        pressure_weights, power_weights = 1 / pressure_coef**2, 1 / power_coef**2
+        psi_init = np.linalg.lstsq(psi_design * np.sqrt(pressure_weights)[:, None], pressure_coef * np.sqrt(pressure_weights), rcond=None)[0]
+        lam_init = np.linalg.lstsq(lam_design * np.sqrt(power_weights)[:, None], power_coef * np.sqrt(power_weights), rcond=None)[0]
+        params = np.concatenate([psi_init, lam_init, np.zeros(n_bumps)])
+
+        penalised, penalty_scale = np.zeros(len(params)), np.ones(len(params))
+        penalised[2:n_psi] = 1
+        penalised[n_psi + 2:n_psi + n_lam] = 1
+        penalty_scale[:n_psi], penalty_scale[n_psi:n_psi + n_lam] = pressure_coef.std(), power_coef.std()
+        loss_penalty = np.zeros(len(params))
+        loss_penalty[-n_bumps:] = np.sqrt(self.ridge_loss) / 5.0
+        curve_penalty_weight = np.sqrt(self.ridge_curve)
+
+        for _ in range(3):
+            pressure_mean, power_mean = self.mean(phi, speed, params)
+            pressure_sd, power_sd = (np.sqrt(variance_part) for variance_part in self.variance(pressure_mean, power_mean, speed))
+
+            def residual(trial_params, pressure_sd=pressure_sd, power_sd=power_sd):
+                pressure_fit, power_fit = self.mean(phi, speed, trial_params)
+                return np.concatenate([(pressure_coef - pressure_fit) / pressure_sd, (power_coef - power_fit) / power_sd, curve_penalty_weight * penalised * trial_params / penalty_scale, loss_penalty * trial_params])
+
+            params = least_squares(residual, params, x_scale="jac").x
+            pressure_mean, power_mean = self.mean(phi, speed, params)
+            self._fit_noise(pressure_coef - pressure_mean, power_coef - power_mean, pressure_mean, power_mean, speed)
+
+        self.theta = params
+        self.grid = np.linspace(0.0, phi.max() * 1.04, N_GRID)
+        return self
+
+    def predict(self, speed, pressure_rise, power, tau):
+        speed = speed[:, None]
+        pressure_coef, power_coef = pressure_rise[:, None] / speed**2, power[:, None] / speed**3
+        pressure_mean, power_mean = self.mean(self.grid[None, :], speed, self.theta)
+        pressure_var, power_var = self.variance(pressure_mean, power_mean, speed)
+        log_prob = -0.5 * ((pressure_coef - pressure_mean) ** 2 / pressure_var + (power_coef - power_mean) ** 2 / power_var) / tau - 0.5 * np.log(pressure_var) - 0.5 * np.log(power_var)
+        log_prob -= log_prob.max(1, keepdims=True)
+        probs = np.exp(log_prob)
+        probs /= probs.sum(1, keepdims=True)
+        phi_mean = probs @ self.grid
+        phi_sd = np.sqrt(np.maximum(probs @ self.grid**2 - phi_mean**2, 0.0))
+        return speed[:, 0] * phi_mean, speed[:, 0] * phi_sd
+
+
+def tune(speed, pressure_rise, power, flow, folds):
+    best = None
+    for (deg_psi, deg_lam), bump_width, ridge_loss in product([(4, 4), (4, 5), (5, 5)], (0.05, 0.08, 0.12), (0.3, 1.0, 3.0)):
+        out_of_fold = {tau: (np.zeros(len(flow)), np.zeros(len(flow))) for tau in TAUS}
+        for train_idx, val_idx in folds:
+            model = Pump(deg_psi, deg_lam, bump_width, ridge_loss).fit(speed[train_idx], pressure_rise[train_idx], power[train_idx], flow[train_idx])
+            for tau in TAUS:
+                out_of_fold[tau][0][val_idx], out_of_fold[tau][1][val_idx] = model.predict(speed[val_idx], pressure_rise[val_idx], power[val_idx], tau)
+        for tau in TAUS:
+            score = np.mean([rmse(flow[val_rows], out_of_fold[tau][0][val_rows]) for _, val_rows in folds])
+            if best is None or score < best[0]:
+                best = (score, (deg_psi, deg_lam, bump_width, ridge_loss), tau, out_of_fold[tau])
+    return best
+
+
+def main():
+    train_df, test_df = load_case1()
+    speed, pressure_rise, power, flow, groups = arrays(train_df)
+    speed_test, pressure_rise_test, power_test, flow_test, _ = arrays(test_df)
+    folds = list(group_k_fold(groups, n_splits=5, seed=0))
+
+    score, (deg_psi, deg_lam, bump_width, ridge_loss), tau, (oof_mean, oof_sd) = tune(speed, pressure_rise, power, flow, folds)
+    fold_rmse = [rmse(flow[val_idx], oof_mean[val_idx]) for _, val_idx in folds]
+    fold_mae = [mae(flow[val_idx], oof_mean[val_idx]) for _, val_idx in folds]
+    print("selected: degree psi/lam = %d/%d, P_loss length-scale %.2f krpm, ridge %.1f, tau %.1f" % (deg_psi, deg_lam, bump_width, ridge_loss, tau))
+    print("grouped CV RMSE %.4f (folds %s) | MAE %.4f" % (np.mean(fold_rmse), np.round(fold_rmse, 3), np.mean(fold_mae)))
+
+    mse = np.mean((flow - oof_mean) ** 2)
+    flow_var = max(mse - np.mean(oof_sd**2), 0.0)
+    print("calibration: MSE %.4f, mean posterior var %.4f, implied flow-meter sd %.3f m3/h"
+          % (mse, np.mean(oof_sd**2), np.sqrt(flow_var)))
+
+    model = Pump(deg_psi, deg_lam, bump_width, ridge_loss).fit(speed, pressure_rise, power, flow)
+    q_hat, q_sd = model.predict(speed_test, pressure_rise_test, power_test, tau)
+    interval = 1.96 * np.sqrt(q_sd**2 + flow_var)
+    print("\nlearned: p0 = %.1f W, P_loss(n) spans %.1f W over 1.5-4.8 krpm"
+          % (model._parts(model.theta)[2], np.ptp(model.power_loss(np.linspace(1.5, 4.8, 200)))))
+    print("noise: pressure %.4f bar + %.2f%%, power %.3f W + %.2f%%"
+          % (model.noise_abs[0], 100 * model.noise_rel[0], model.noise_abs[1], 100 * model.noise_rel[1]))
+    print("TEST RMSE %.4f | MAE %.4f | 95%% interval coverage %.3f"
+          % (rmse(flow_test, q_hat), mae(flow_test, q_hat), np.mean(np.abs(flow_test - q_hat) <= interval)))
+
+
+if __name__ == "__main__":
+    main()

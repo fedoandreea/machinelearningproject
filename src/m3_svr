@@ -1,0 +1,75 @@
+import warnings
+from itertools import product
+
+import numpy as np
+from sklearn.svm import SVR
+
+from data_loading import load_case1
+
+warnings.filterwarnings("ignore")
+
+GRID = list(product((1, 10, 100, 1000), (0.03, 0.1, 0.3, 1.0), (0.005, 0.02, 0.05)))
+
+
+def arrays(df):
+    groups = (df["pump_id"].astype(str) + "_" + (df["elapsed_s"] // 300).astype(int).astype(str)).to_numpy()
+    return (df["speed_krpm"].to_numpy(float), df["pressure_rise_bar"].to_numpy(float),
+            df["power_w"].to_numpy(float), df["flow_m3_h"].to_numpy(float), groups)
+
+
+def group_k_fold(groups, n_splits=5, seed=0):
+    unique_groups = np.unique(groups)
+    np.random.default_rng(seed).shuffle(unique_groups)
+    for val_groups in np.array_split(unique_groups, n_splits):
+        is_val = np.isin(groups, val_groups)
+        yield np.where(~is_val)[0], np.where(is_val)[0]
+
+
+def rmse(y, p):
+    return float(np.sqrt(np.mean((y - p) ** 2)))
+
+
+def mae(y, p):
+    return float(np.mean(np.abs(y - p)))
+
+
+def features(n, dp, P):
+    return np.column_stack([dp / n**2, P / n**3, n])
+
+
+def fit_predict(train, test, hp):
+    n, dp, P, Q = train
+    nt, dpt, Pt = test
+    C, gamma, eps = hp
+    Z, Zt = features(n, dp, P), features(nt, dpt, Pt)
+    mu, sd = Z.mean(0), Z.std(0)
+    y = Q / n
+    ym, ys = y.mean(), y.std()
+    model = SVR(kernel="rbf", C=C, gamma=gamma, epsilon=eps).fit((Z - mu) / sd, (y - ym) / ys)
+    return nt * (ym + ys * model.predict((Zt - mu) / sd))
+
+
+def main():
+    train_df, test_df = load_case1()
+    n, dp, P, Q, groups = arrays(train_df)
+    nt, dpt, Pt, Qt, _ = arrays(test_df)
+    folds = list(group_k_fold(groups, n_splits=5, seed=0))
+
+    best = None
+    for hp in GRID:
+        pred = np.zeros(len(Q))
+        for tr, va in folds:
+            pred[va] = fit_predict((n[tr], dp[tr], P[tr], Q[tr]), (n[va], dp[va], P[va]), hp)
+        score = np.mean([rmse(Q[v], pred[v]) for _, v in folds])
+        if best is None or score < best[0]:
+            best = (score, hp, pred)
+    score, hp, pred = best
+    print("selected: C %g, gamma %g, epsilon %g" % hp)
+    print("grouped CV RMSE %.4f | MAE %.4f" % (score, np.mean([mae(Q[v], pred[v]) for _, v in folds])))
+
+    test_pred = fit_predict((n, dp, P, Q), (nt, dpt, Pt), hp)
+    print("TEST RMSE %.4f | MAE %.4f" % (rmse(Qt, test_pred), mae(Qt, test_pred)))
+
+
+if __name__ == "__main__":
+    main()

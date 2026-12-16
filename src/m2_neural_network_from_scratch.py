@@ -24,12 +24,16 @@ class NeuralNetworkScratch:
 
     def init_weights(self, n_inputs):
         sizes = [n_inputs] + list(self.hidden_layers) + [1]
-        self.W = []
-        self.b = []
+        self.W, self.b = [], []
         for i in range(len(sizes) - 1):
-            limit = np.sqrt(6 / (sizes[i] + sizes[i + 1]))
-            self.W.append(self.rng.uniform(-limit, limit, size=(sizes[i], sizes[i + 1])))
-            self.b.append(self.rng.uniform(-limit, limit, size=sizes[i + 1]))
+            fan_in, fan_out = sizes[i], sizes[i + 1]
+            followed_by_activation = i < len(sizes) - 2
+            if self.activation == "relu" and followed_by_activation:
+                self.W.append(self.rng.normal(0, np.sqrt(2 / fan_in), size=(fan_in, fan_out)))  # He
+            else:
+                limit = np.sqrt(6 / (fan_in + fan_out))
+                self.W.append(self.rng.uniform(-limit, limit, size=(fan_in, fan_out)))  # Glorot uniform
+            self.b.append(np.zeros(fan_out))
 
     def forward(self, X):
         layers = [X]
